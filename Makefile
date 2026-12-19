@@ -53,6 +53,7 @@ test-frontend:
 	node frontend/tests/blank_outing.test.mjs
 	node frontend/tests/catch_log.test.mjs
 	node frontend/tests/fish_book.test.mjs
+	node frontend/tests/catch_pins.test.mjs
 
 # 本番 Supabase への操作（要: SUPABASE_ACCESS_TOKEN / SUPABASE_PROJECT_REF）
 db-migrate:

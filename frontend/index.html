@@ -180,7 +180,7 @@
     showFishingScoreHelp, tideType, TIDE_TYPE_COLORS,
     renderHourlyStrip, renderRainLead, renderTideWeatherChart, CHART_SLOT_PX,
     listSpots, listRecords, icon, renderIcons,
-    recordFishName, ownerBadge, nowInJst, hoursFromHhmm, addJstDays,
+    ownerBadge, nowInJst, hoursFromHhmm, addJstDays,
     listTidePoints, fetchTideForPoint, savedTidePoint, saveTidePoint, formatLag,
     pickBaseSpot, spotTidePoint, savedBaseSpot, saveBaseSpot, attachSpotPicker,
     rememberedView, rememberView, sameView,
@@ -195,11 +195,11 @@
     isCoordinateInJapan, tideLevelAt, sunTimes,
     tideFlowAt, TIDE_FLOW_LABELS, tidePhaseAt, nextTideEvent, nextSunEvent, formatCountdown,
     recordOutcome,
-    outcomeLead,
     recommendSpots, groupOutings, historyLine, phaseLine,
     RECORD_RECOMMEND_COLUMNS, isRecommendable, fishingScoreOfDay, fetchWeatherMulti,
     stars, tidePointOfSpot,
     listSpecies, listAllRecords, RECORD_BOOK_PROGRESS_COLUMNS, fishBook,
+    listRecordsBetween, catchPinsFor, wireCatchPins, recordTitleHtml,
   } from "./assets/app.js";
 
   // 静岡県特化のため既定は舞阪（浜名湖口・遠州灘西部の基準）
@@ -223,6 +223,15 @@
   const camLive = new Map();          // ライブカメラの code → いま配信中か（D-156）
   let liveCams = [];                  // 出しているカメラ（毎分の書き直しが引く）
   const CHART_H = 152;                // グラフの高さ（潮位目盛りの箱もこれに合わせる）
+  /* 潮汐グラフの釣果ピン（D-184）。**宣言はここ**。renderChart が最初の描画で読む
+     （const / let は巻き上がらない。下のほうに置くと最初の描画で落ちる・D-077） */
+  let pinRecords = [];                // グラフの 3 日ぶんの釣果（ピンの材料）
+  let pinsLoadedAt = 0;               // 最後に取った時刻。戻ってきたときの取り直しを間引く
+  let pinsByKey = new Map();          // ピンの鍵 → 釣果（チップが引く）
+  let chartPoint = null;              // グラフの潮汐地点（"ST:MI" など）。同じ潮かを見る
+  let tidePointList = [];             // 潮汐地点の一覧（観測所と時差）
+  let catchChip = null;               // ピンを押すと開くチップ
+  const PIN_REFRESH_MS = 2 * 60 * 1000;
 
   // いま何でスコアを判定したか。スコア円を押されたときに説明へ渡す
   let scoreContext = null;
@@ -360,6 +369,24 @@
 
     // renderHero が中で renderHourly まで呼ぶ（★を出すのに点の材料が要るため・D-116）
     renderHero(baseSpot, tide, weather, point, sunCache.get(today) ?? null);
+    /* 釣果のピン（D-184）。チップは最初の描画の前に付ける。押し下げは器で受けるので、
+       毎分描き直しても付け直さなくてよい */
+    chartPoint = point?.value ?? null;
+    tidePointList = points;
+    catchChip = wireCatchPins({
+      plot: document.querySelector("#tide-block .tide-plot"),
+      scroller: document.getElementById("tide-scroller"),
+      track: document.getElementById("tide-track"),
+      recordsOf: (key) => pinsByKey.get(key)?.records ?? [],
+      today,
+    });
+    /* 凡例の「釣果 N」。グラフの外（左の過去）にあるピンにも気づけるように。
+       押すと**いちばん新しい釣果**のところへ送って開く。凡例は毎分描き直すので、器で受ける */
+    document.getElementById("tide-legend").addEventListener("click", (e) => {
+      if (!e.target.closest("[data-catch-jump]")) return;
+      const latest = [...pinsByKey.values()].sort((a, b) => b.h - a.h)[0];
+      if (latest) catchChip.reveal(latest.key);
+    });
     renderChart();
     renderNow();
     /* 開きっぱなしにして、しばらく経ってからまた見たときに
@@ -378,6 +405,19 @@
         + ` · 出典: ${WEATHER_SOURCE}`
       : `出典: ${WEATHER_SOURCE}`;
     scrollToNow("auto");
+
+    /* 釣果のピン（D-184）は**待たない**。グラフを描いてから重ねる。
+       「誰かの釣果が入ったら」なので、開きっぱなしのホームに**戻ってきたとき**も取り直す。
+       毎分の書き直しでは取りに行かない（D-157 の「通信しない」）。
+       戻ってきたときだけ、前に取ってから 2 分以上たっていれば 1 本 */
+    loadCatchPins().catch(() => {});
+    const refreshPinsOnReturn = () => {
+      if (document.visibilityState !== "visible" || !pinsLoadedAt) return;
+      if (Date.now() - pinsLoadedAt < PIN_REFRESH_MS) return;
+      loadCatchPins().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", refreshPinsOnReturn);
+    window.addEventListener("pageshow", refreshPinsOnReturn);
 
     // 前後の日をあとから読み足す。明日ぶんが届いたらスコアを描き直す（D-115）
     loadNeighbours(point, weatherAt,
@@ -1038,16 +1078,24 @@
     const tides = chartDays.map((date) => tideCache.get(date) ?? null);
     /* 潮位と 1 時間ごとの天気を 1 枚の図にする（D-170〜D-175）。組み立ては
        潮汐画面と同じ関数（D-176）。scoreOf は renderHero が先に決めている（呼び出し順は固定） */
+    /* 釣果のピン（D-184）。材料は loadCatchPins が入れる。同じ潮の場所かどうかは
+       グラフの潮汐地点と比べる（違えば曲線ではなく時刻の線の上） */
+    const pins = catchPinsFor(pinRecords, { days: chartDays, point: chartPoint, points: tidePointList });
     const result = renderTideWeatherChart({
       track, axis, days: chartDays, tides, suns: sunCache, today: todayInJst(),
-      weatherHours: weatherCache, scoreOf, chartH: CHART_H, padTop: 28, padBottom: 20,
+      weatherHours: weatherCache, scoreOf, chartH: CHART_H, padTop: 28, padBottom: 20, pins,
     });
     if (!result) {
       track.innerHTML = `<div class="empty">潮汐データを取得できませんでした</div>`;
       document.getElementById("tide-legend").innerHTML = "";
       axis.innerHTML = "";
+      pinsByKey = new Map();
+      catchChip?.close();
       return;
     }
+    // 描いたピンだけを覚える（潮汐の届いていない日のピンは、まだ描いていない）
+    pinsByKey = new Map(result.pinMarks.map((m) => [m.key, m]));
+    const pinned = result.pinMarks.reduce((n, m) => n + m.records.length, 0);
     document.getElementById("chart-units").hidden = !result.hasCards;
 
     /* いまの潮位はヒーローの「いまの潮」に大きく出したので、凡例からは落とす（D-129）。
@@ -1065,8 +1113,22 @@
     document.getElementById("tide-legend").innerHTML =
       `<span class="lg lg-now">${icon("clock", { size: 13 })} 現在 ${now.hhmm}</span>`
       + `<span class="lg">潮位 ${result.min}〜${result.max}cm</span>`
-      + (station ? `<span class="lg">${escapeHtml(station)}</span>` : "");
+      + (station ? `<span class="lg">${escapeHtml(station)}</span>` : "")
+      + (pinned ? `<button type="button" class="lg lg-catch" data-catch-jump
+          aria-label="グラフの中の釣果 ${pinned} 件。押すといちばん新しい釣果のところへ移ります"
+          >${icon("map-pin", { size: 13 })}釣果 ${pinned}</button>` : "");
     document.getElementById("tide-station").textContent = "";
+    // 開いているチップがあれば、描き直したピンに置き直す（無くなっていれば閉じる）
+    catchChip?.sync();
+  }
+
+  /* 潮汐グラフの釣果ピン（D-184）。グラフの 3 日ぶん（昨日〜明日）の釣果を取って重ねる。
+     **取れなくても黙って何も出さない**（ピンが無いだけで、グラフは困らない） */
+  async function loadCatchPins() {
+    if (!chartPoint || !chartDays.length) return;
+    pinsLoadedAt = Date.now();
+    pinRecords = await listRecordsBetween(chartDays[0], chartDays.at(-1));
+    renderChart();
   }
 
   /** いまの時間のカードが左から 2 枚目に来るようにスクロールする（D-170）。
@@ -1139,11 +1201,8 @@
     }
     box.innerHTML = records.map((r) => {
       const outcome = recordOutcome(r);
-      const title = outcome.value === "none"
-        ? `${icon(outcome.iconName, { size: 15 })} ${outcome.label}`
-        : outcomeLead(r)
-          + `${escapeHtml(recordFishName(r))}${r.length_cm ? ` ${r.length_cm}cm` : ""}`
-          + (r.catch_count > 1 ? ` ×${r.catch_count}` : "");
+      // 見出しはグラフのピンのチップと同じ形（D-184）。組み立ては 1 か所
+      const title = recordTitleHtml(r);
       const when = formatJstDate(r.fished_at, { weekday: true })
         + (r.fished_time ? ` ${r.fished_time.slice(0, 5)}` : "");
       const sub = [when, r.spot_name, r.lure_label]

@@ -29,6 +29,7 @@ function columnsOf(name) {
 const LIST = columnsOf('RECORD_LIST_COLUMNS');
 const TREND = columnsOf('RECORD_TREND_COLUMNS');
 const BOOK = columnsOf('RECORD_BOOK_COLUMNS');
+const PIN = columnsOf('RECORD_PIN_COLUMNS');
 
 /* `r.` で始まるが釣果の列ではないもの。**足すときは理由を書く。** */
 const IGNORE = new Set([
@@ -82,8 +83,28 @@ for (const file of ['../records.html', '../index.html', '../spot.html']) {
   for (const c of ['outcome', 'is_skunked']) check(`図鑑の列にも ${c} がある`, BOOK.has(c));
 }
 
+/* ---- 潮汐グラフの釣果ピン（D-184）。組み立て・絵・チップが読む列 ---- */
+{
+  const start = APP.indexOf('潮汐グラフの釣果ピン（D-184）\n');
+  const end = APP.indexOf('export function wireCatchPins', start);
+  const helpers = ['recordTitleHtml', 'recordFishName', 'ownerBadge', 'outcomeLead'].map((fn) => {
+    const s = APP.indexOf(`export function ${fn}(`);
+    return APP.slice(s, APP.indexOf('\nexport ', s + 10));
+  }).join('\n');
+  const source = APP.slice(start, end) + helpers;
+  const missing = [...new Set(used(source))].filter((c) => !PIN.has(c));
+  check('ピン（組み立て・絵・チップ）が読む列は、ピンの取る列に入っている',
+    start >= 0 && end > start && missing.length === 0, missing.length ? `不足: ${missing.join(', ')}` : `${PIN.size} 列`);
+  /* `r.` 以外の名前で読んでいる列（ピンの絵は「まとまりの代表」を lead と呼ぶ）。
+     走査に出てこないので、名指しで確かめる。到達段階の判定（recordOutcome）が読む列も */
+  for (const c of ['fish_label', 'fished_time', 'outcome', 'is_skunked']) check(`ピンの列に ${c} がある`, PIN.has(c));
+  /* 16 = チップの 2 行（時刻・到達段階・魚・大きさ・匹数／誰・どこ・潮位置）＋ 同じ潮かの判定 2 列 ＋ id。
+     fish_name_local は fish_label と中身が重なる（ビューの COALESCE）が、recordFishName が読むので取る */
+  check('ピンの列は少ないまま（チップに要るぶんだけ）', PIN.size <= 16, `${PIN.size} 列`);
+}
+
 /* ---- 一覧でも傾向でも使う共通の部品 ---- */
-const HELPERS = ['recordOutcome', 'recordFishName', 'lureCategoryText', 'ownerBadge'];
+const HELPERS = ['recordOutcome', 'recordFishName', 'lureCategoryText', 'ownerBadge', 'recordTitleHtml'];
 for (const fn of HELPERS) {
   const start = APP.indexOf(`export function ${fn}(`);
   if (start < 0) { check(`${fn} が app.js にある`, false); continue; }
