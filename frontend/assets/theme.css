@@ -614,6 +614,91 @@ main { padding: 16px; max-width: 640px; margin: 0 auto; }
    top はいちばん上のスコアの帯（4px）の下 */
 .chart-body { position: relative; }
 .chart-body .chart-hours { position: absolute; top: 11px; left: 0; display: grid; pointer-events: none; }
+
+/* ---------- 潮汐グラフの釣果ピン（D-184） ----------
+   押せる大きさ 44px の透明な箱（D-150）。**箱の下端の真ん中がピンの先**で、
+   left / top は先の位置（JS が渡す）。絵は箱の下のほうの頭（.cp-head）と先（三角）だけ。
+   色は釣れた時刻の印と同じ緑（記録の画面のグラフ・現在時刻のカラシと見分ける） */
+.catch-pin {
+  position: absolute; z-index: 2;
+  width: 44px; height: 44px; margin: -44px 0 0 -22px; padding: 0;
+  display: flex; align-items: flex-end; justify-content: center;
+  background: none; border: 0; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.catch-pin .cp-head {
+  position: relative; box-sizing: border-box; margin-bottom: 6px;   /* 6px = 先の三角 */
+  width: 20px; height: 20px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg-deep); color: var(--green); border: 1.5px solid var(--green);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+}
+.catch-pin .cp-head .icon { width: 12px; height: 12px; }
+/* 先。下向きの三角で、頭の下から箱の下端（= 先の位置）まで */
+.catch-pin .cp-head::after {
+  content: ""; position: absolute; left: 50%; top: calc(100% - 1px); transform: translateX(-50%);
+  border-style: solid; border-width: 7px 4px 0; border-color: var(--green) transparent transparent;
+}
+/* 釣った（取り込めた）ピンは塗る。バラシ・アタリ・目視は縁だけ */
+.catch-pin.landed .cp-head { background: var(--green); color: var(--bg-deep); }
+/* 別の潮の場所の釣果（時刻の線の上）。**曲線に載っていない**ことが絵でも分かるよう縁を点線に */
+.catch-pin.off-curve .cp-head { border-style: dashed; }
+.catch-pin.off-curve.landed .cp-head { background: var(--bg-deep); color: var(--green); }
+/* まとめた本数 */
+.catch-pin .cp-n {
+  position: absolute; top: -7px; right: -9px; min-width: 15px; height: 15px; padding: 0 3px;
+  box-sizing: border-box; border-radius: 8px; background: var(--mustard); color: var(--bg-deep);
+  font: 700 9px/15px 'JetBrains Mono', monospace; text-align: center;
+}
+.catch-pin[aria-expanded="true"] .cp-head,
+.catch-pin:focus-visible .cp-head { outline: 2px solid var(--mustard-lt); outline-offset: 2px; }
+
+/* ピンを押すと開くチップ。グラフの枠（.tide-plot）の中に置き、枠からはみ出さない位置に JS が置く。
+   行は押すとその釣果の詳しいところへ。**当たりは 1 行 44px 以上** */
+.catch-chip {
+  position: absolute; z-index: 5; box-sizing: border-box;
+  display: flex; flex-direction: column;
+  background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 10px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+.catch-chip[hidden] { display: none; }
+.catch-chip .cc-list { min-height: 0; overflow-y: auto; border-radius: inherit; }
+.catch-chip .cc-note {
+  flex: 0 0 auto; padding: 6px 10px 0; font-size: 10px; line-height: 1.4; color: var(--text-muted);
+}
+/* チップの下（上に開いたとき）からピンを指す三角。位置は --arrow-x（JS） */
+.catch-chip::after {
+  content: ""; position: absolute; left: var(--arrow-x, 50%); bottom: -6px;
+  width: 10px; height: 10px; transform: translateX(-50%) rotate(45deg);
+  background: var(--bg-card);
+  border-right: 1px solid var(--border-strong); border-bottom: 1px solid var(--border-strong);
+}
+.catch-chip.below::after {
+  top: -6px; bottom: auto; border: 0;
+  border-left: 1px solid var(--border-strong); border-top: 1px solid var(--border-strong);
+}
+.catch-chip .cc-row {
+  display: flex; align-items: center; gap: 8px; min-height: 44px; box-sizing: border-box;
+  padding: 7px 10px; color: var(--text-primary); text-decoration: none;
+}
+.catch-chip .cc-row + .cc-row { border-top: 1px solid var(--border); }
+.catch-chip .cc-row:active { background: var(--bg-raised); }
+.catch-chip .cc-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.catch-chip .cc-main { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; font-size: 13px; }
+.catch-chip .cc-time { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--text-secondary); }
+.catch-chip .cc-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--text-secondary); }
+.catch-chip .cc-where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.catch-chip .cc-go { flex: 0 0 auto; display: flex; color: var(--text-muted); }
+
+/* 凡例の「釣果 N」。押すといちばん新しい釣果のところへ送って開く。
+   字の大きさは凡例に合わせ、押せる高さは上下に広げて 44px にする（見た目は詰めたまま） */
+.tide-legend .lg-catch {
+  position: relative; padding: 3px 9px; border-radius: 999px;
+  background: none; border: 1px solid var(--green); color: #A5D6A7;
+  font: inherit; font-size: 11px; cursor: pointer;
+}
+.tide-legend .lg-catch::before { content: ""; position: absolute; inset: -12px -4px; }
+.tide-legend .lg-catch .icon { width: 13px; height: 13px; }
 /* 幅は JS が style で渡す（CHART_CARD_W）。ここに書くと 2 か所になる */
 .chart-hours .hour-card { justify-self: center; grid-row: 1; }
 

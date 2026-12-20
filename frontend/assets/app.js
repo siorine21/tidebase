@@ -464,7 +464,7 @@ export function tideTimelineSvg({
   days, tides, suns = new Map(), today = null, marker = null,
   dayUnits = 320, height = 176, padTop = 30, padBottom = 30,
   scoreOf = null, weatherHours = null, gridStepHours = 2,
-  headH = 0, dimPast = false,
+  headH = 0, dimPast = false, pins = null,
 }) {
   const width = dayUnits * days.length;
   const totalHours = days.length * 24;
@@ -710,6 +710,20 @@ export function tideTimelineSvg({
     }
   }
 
+  /* 釣果のピン（D-184）。**位置だけここで決める**（時刻 → x・潮位 → y の換算はここにしか無い）。
+     絵は HTML で重ねる（押せる大きさを取るため）。
+     - onCurve（グラフと同じ潮の釣果）は、その時刻の曲線の上に先を置く
+     - そうでないものは、時刻の線（いちばん下の線）の上に置く。**曲線には載せない**
+       （浜名湖の奥は舞阪より 3 時間近く遅れる。同じ時刻の曲線に置くと、別の潮位置に見える）
+     - 曲線に置くはずの日の潮汐がまだ届いていなければ、**今は出さない**。
+       線の上に出してから届いたら曲線へ跳ぶ、という動きをさせない */
+  const pinMarks = (pins ?? []).map((pin) => {
+    const d = Math.min(days.length - 1, Math.max(0, Math.floor(pin.h / 24)));
+    if (!pin.onCurve) return { ...pin, x: x(pin.h), y: height - padBottom };
+    const level = tideLevelAt(tides[d]?.hourly_levels_cm, Math.min(pin.h - d * 24, 23));
+    return level == null ? null : { ...pin, x: x(pin.h), y: y(level) };
+  }).filter(Boolean);
+
   const svg = `
     <svg class="tide-graph tide-graph-lg" viewBox="0 0 ${width} ${height}"
          preserveAspectRatio="none" role="img"
@@ -729,7 +743,7 @@ export function tideTimelineSvg({
       ${marks}
       ${markerMark}
     </svg>`;
-  return { svg, ruler, min, max, sunMarks, levelTicks };
+  return { svg, ruler, min, max, sunMarks, levelTicks, pinMarks };
 }
 
 /**
@@ -2541,7 +2555,16 @@ export function tidePhaseAt(tide, hhmm, { previous = null, next = null } = {}) {
   const low = Math.min(back.v, forward.v);
   const fraction = Math.min(1, Math.max(0, (level - low) / span));
   const tenth = Math.round(fraction * 10);
-  return { tenth, rising, label: `${rising ? "上げ" : "下げ"}${tenth}分` };
+  return { tenth, rising, label: phaseLabel(tenth, rising) };
+}
+
+/** 「上げ 4 分」の言い方（D-138）。保存してある潮位置（tide_phase_tenth / rising）も
+    これで言葉にする。**書き方を 1 か所にする**（計算したものと保存したものが別の形で出ない）。
+    どちらかが無ければ null */
+export function phaseLabel(tenth, rising) {
+  if (tenth == null || rising == null) return null;
+  const n = Number(tenth);
+  return Number.isFinite(n) ? `${rising ? "上げ" : "下げ"}${n}分` : null;
 }
 
 /**
@@ -3401,6 +3424,25 @@ export const RECORD_BOOK_PROGRESS_COLUMNS = [
   "is_mine", "outcome", "is_skunked", "fish_species_id",
 ].join(",");
 
+/* 潮汐グラフの釣果ピン（D-184）が読む列。チップの中身（時刻・到達段階・魚・大きさ・
+   誰・どこ・**その場所の**潮位置）と、**どの潮の地点の釣果か**（同じ潮なら曲線の上に置く）だけ */
+export const RECORD_PIN_COLUMNS = [
+  "id", "is_mine", "owner_name", "fished_at", "fished_time", "outcome", "is_skunked",
+  "fish_label", "fish_name_local", "length_cm", "catch_count", "spot_name",
+  "spot_tide_station_code", "spot_tide_area_code", "tide_phase_tenth", "tide_phase_rising",
+].join(",");
+
+/**
+ * fished_at が from〜to（両端を含む）の釣果。潮汐グラフのピン（D-184）が使う。
+ * グラフは昨日〜明日の 3 日ぶんなので、ふだんは数件。上限は念のため
+ */
+export async function listRecordsBetween(from, to, { columns = RECORD_PIN_COLUMNS, limit = 200 } = {}) {
+  const { data, error } = await inRecordOrder(client.from("record_feed").select(columns))
+    .gte("fished_at", from).lte("fished_at", to).limit(limit);
+  if (error) throw error;
+  return data ?? [];
+}
+
 /**
  * @param {string} [input.columns] 取る列。既定は一覧に要るぶん
  * @param {boolean} [input.mineOnly] 自分の記録だけ。**取ってから捨てるのをやめる**（D-126）
@@ -3537,6 +3579,19 @@ export function ownerBadge(record) {
   return record?.is_mine
     ? `<span class="owner-badge mine">自分</span>`
     : `<span class="owner-badge">${escapeHtml(record?.owner_name ?? "メンバー")}</span>`;
+}
+
+/**
+ * 釣果の見出し（「釣果 マルスズキ 62cm ×2」）。ホームの最近の釣果と、潮汐グラフの
+ * ピンのチップ（D-184）で**同じ形**にする。2 か所に書くと片方だけ変わる。
+ * ボウズは魚の名前の代わりに「何も無し」
+ */
+export function recordTitleHtml(r) {
+  const outcome = recordOutcome(r);
+  if (outcome.value === "none") return `${icon(outcome.iconName, { size: 15 })} ${outcome.label}`;
+  return outcomeLead(r)
+    + `${escapeHtml(recordFishName(r))}${r.length_cm ? ` ${r.length_cm}cm` : ""}`
+    + (r.catch_count > 1 ? ` ×${r.catch_count}` : "");
 }
 
 /**
@@ -6359,7 +6414,7 @@ export function chartHourCardsHtml({ days, weatherHours }) {
  */
 export function renderTideWeatherChart({
   track, axis, days, tides, suns, today, weatherHours, scoreOf = null,
-  chartH, padTop = 28, padBottom = 20,
+  chartH, padTop = 28, padBottom = 20, pins = null,
 }) {
   const dayPx = CHART_SLOT_PX * 24;
   // 器の幅は日数から決める。CSS 側に日数を書かない（D-128）
@@ -6368,13 +6423,14 @@ export function renderTideWeatherChart({
   const height = chartH + CHART_HEAD_H;
   const result = tideTimelineSvg({
     days, tides, suns, today, dayUnits: dayPx, height, padTop, padBottom,
-    gridStepHours: 1, headH: CHART_HEAD_H, dimPast: true, scoreOf, weatherHours,
+    gridStepHours: 1, headH: CHART_HEAD_H, dimPast: true, scoreOf, weatherHours, pins,
   });
   if (!result) return null;
   const cards = chartHourCardsHtml({ days, weatherHours });
   // 日付の帯はグラフと同じ器に入れる（横スクロールに追従する・D-121）
+  // 釣果のピン（D-184）は天気の列より上に重ねる（押せるように・列は押せない）
   track.innerHTML = result.ruler
-    + `<div class="chart-body">${result.svg}${cards}</div>`
+    + `<div class="chart-body">${result.svg}${cards}${catchPinsHtml(result.pinMarks)}</div>`
     + sunStripHtml(result.sunMarks);
   // SVG の高さは CSS の既定ではなく、天気の段ぶん足した高さ（座標と 1:1）
   const graph = track.querySelector("svg.tide-graph");
@@ -6387,6 +6443,258 @@ export function renderTideWeatherChart({
     ? `${graph.getBoundingClientRect().top - plot.getBoundingClientRect().top}px` : "0px";
   axis.innerHTML = levelAxisHtml(result.levelTicks);
   return { ...result, hasCards: Boolean(cards) };
+}
+
+/* ================================================================
+   潮汐グラフの釣果ピン（D-184）
+   本人の要望:「潮汐グラフのところに、誰かの釣果が入ったらその時間を示すピンを打ち、
+   タップすると釣果の概要が見えるチップを。チップの中に詳しい釣果へのリンクも」。
+
+   - 載せるのは、見えている釣果（自分＋グループに公開された分）のうちグラフの日付のもの。
+     **ボウズは載せない**（時刻の出来事ではない。行った時刻が入っているだけ）
+   - **同じ潮の場所の釣果だけ、曲線の上に置く**（同じ観測所で、時差 30 分以内）。
+     それ以外（御前崎・浜名湖の奥など）は時刻の線の上に置く（位置は tideTimelineSvg）
+   - 近い時刻（最初の 1 件から 45 分以内）は 1 本にまとめて数を添える。
+     ピンの頭は 20px で、1 時間 33px の中では 45 分より近いと重なる
+   ================================================================ */
+
+export const PIN_CLUSTER_MINUTES = 45;
+export const PIN_SAME_TIDE_MINUTES = 30;
+/** ピンの頭の高さ（丸 20px ＋ 先 6px）。チップをこの上に置く。theme.css の .cp-head と対 */
+const PIN_HEAD_PX = 26;
+
+/** 潮汐地点の「どの観測所の、何分遅れの潮か」。分からなければ null（分からないものは同じにしない） */
+function tideClockOf(value, points) {
+  if (!value) return null;
+  const p = (points ?? []).find((x) => x.value === value);
+  if (p) return { station: p.station, lag: Number(p.lagMinutes) || 0 };
+  return value.startsWith("ST:") ? { station: value.slice(3), lag: 0 } : null;
+}
+
+/**
+ * 2 つの潮汐地点（"ST:MI" / "AR:HN-KIGA" の形）が同じ潮と言えるか。
+ * **同じ観測所で、時差が 30 分以内。** 舞阪と今切口（時差 0）は同じ、
+ * 舞阪と弁天島（40 分）・気賀（165 分）・御前崎（別の観測所）は違う
+ */
+export function sameTide(a, b, points) {
+  const x = tideClockOf(a, points), y = tideClockOf(b, points);
+  return Boolean(x && y && x.station === y.station
+    && Math.abs(x.lag - y.lag) <= PIN_SAME_TIDE_MINUTES);
+}
+
+/**
+ * グラフに打つピンを組み立てる。
+ * @param {object[]} records RECORD_PIN_COLUMNS の釣果
+ * @param {{days:string[], point:string|null, points?:object[]}} opt
+ *   point はグラフの潮汐地点の値（"ST:MI" など）。points は listTidePoints() の一覧
+ * @returns {{key:string, h:number, onCurve:boolean, records:object[]}[]}
+ *   h はグラフの左端（days[0] の 0 時）からの時間。records は時刻順
+ */
+export function catchPinsFor(records, { days, point, points = [] }) {
+  const items = [];
+  for (const r of records ?? []) {
+    if (recordOutcome(r).value === "none") continue;
+    const d = days.indexOf(r.fished_at);
+    const hours = hoursFromHhmm(String(r.fished_time ?? "").slice(0, 5));
+    if (d < 0 || hours == null) continue;
+    const at = tidePointOfSpot({
+      tide_area_code: r.spot_tide_area_code, tide_station_code: r.spot_tide_station_code,
+    });
+    items.push({ r, h: d * 24 + hours, onCurve: Boolean(point) && sameTide(point, at, points) });
+  }
+  items.sort((a, b) => a.h - b.h || String(a.r.id).localeCompare(String(b.r.id)));
+  /* まとめるのは**同じ段どうし**（曲線の上と、時刻の線の上は重ならない）。
+     測るのは「まとまりの最初の 1 件から」。隣どうしで測ると、
+     30 分おきに 4 件あれば 1 本につながって 1 時間半に広がる */
+  const groups = [];
+  for (const lane of [true, false]) {
+    let group = null;
+    for (const item of items.filter((it) => it.onCurve === lane)) {
+      if (group && item.h - group[0].h <= PIN_CLUSTER_MINUTES / 60) { group.push(item); continue; }
+      group = [item];
+      groups.push(group);
+    }
+  }
+  return groups.map((g) => ({
+    // 鍵は最初の 1 件の id。描き直しても同じピンを指す（開いたチップを閉じない）
+    key: `${g[0].onCurve ? "c" : "t"}:${g[0].r.id}`,
+    h: g.reduce((sum, it) => sum + it.h, 0) / g.length,
+    onCurve: g[0].onCurve,
+    records: g.map((it) => it.r),
+  })).sort((a, b) => a.h - b.h);
+}
+
+/**
+ * ピンの絵（HTML）。**押せる大きさ（44px）の箱の、下端の真ん中がピンの先。**
+ * 頭の印は、まとまりの中に釣った 1 匹があればその印（無ければ最初の 1 件の印）。
+ * 釣ったピンは塗り、バラシ・アタリ・目視は縁だけ
+ */
+export function catchPinsHtml(marks) {
+  return (marks ?? []).map((m) => {
+    const lead = m.records.find((r) => recordOutcome(r).value === "landed") ?? m.records[0];
+    const outcome = recordOutcome(lead);
+    const n = m.records.length;
+    // 読み上げ用。魚種の無い記録に「魚」「釣果」と足さない（「バラシ 魚」と読まれる）
+    const label = `${String(lead.fished_time ?? "").slice(0, 5)} ${outcome.short}`
+      + `${lead.fish_label ? ` ${lead.fish_label}` : ""}${n > 1 ? `、ほか ${n - 1} 件` : ""}`;
+    return `<button type="button" class="catch-pin${outcome.value === "landed" ? " landed" : ""}${
+      m.onCurve ? "" : " off-curve"}" data-pin="${escapeHtml(m.key)}"`
+      + ` style="left:${m.x.toFixed(1)}px;top:${m.y.toFixed(1)}px"`
+      + ` aria-label="${escapeHtml(label)}" aria-expanded="false" aria-controls="catch-chip"`
+      + `><span class="cp-head">${icon(outcome.iconName, { size: 12 })}${
+        n > 1 ? `<span class="cp-n">${n}</span>` : ""}</span></button>`;
+  }).join("");
+}
+
+/**
+ * チップの中身（D-184）。1 件 1 行で、**行を押すとその釣果の詳しいところへ行く。**
+ * 2 行目は「誰・どこ・**その場所の**潮位置」。潮位置は釣果に保存してある値で、
+ * グラフの曲線（別の地点のことがある）から読んだものではない
+ */
+export function catchChipHtml(records, { today }) {
+  const yesterday = today ? addJstDays(today, -1) : null;
+  return (records ?? []).map((r) => {
+    const time = String(r.fished_time ?? "").slice(0, 5);
+    const day = r.fished_at === today ? ""
+      : r.fished_at === yesterday ? "昨日 " : `${formatJstDate(r.fished_at)} `;
+    const phase = phaseLabel(r.tide_phase_tenth, r.tide_phase_rising);
+    const where = [r.spot_name ? escapeHtml(r.spot_name) : null, phase].filter(Boolean).join(" · ");
+    return `<a class="cc-row" href="record.html?id=${encodeURIComponent(r.id)}">`
+      + `<span class="cc-text">`
+      + `<span class="cc-main"><span class="cc-time">${escapeHtml(day + time)}</span>${recordTitleHtml(r)}</span>`
+      + `<span class="cc-sub">${ownerBadge(r)}${where ? `<span class="cc-where">${where}</span>` : ""}</span>`
+      + `</span>`
+      + `<span class="cc-go" aria-hidden="true">${icon("chevron-right", { size: 14 })}</span>`
+      + `</a>`;
+  }).join("");
+}
+
+/**
+ * ピンを押すとチップを開く（D-184）。
+ * - グラフは毎分描き直す（D-157）ので、押し下げは器（track）で受ける。中身が替わっても受けられる
+ * - チップはスクローラの外（plot）に 1 つだけ置く。描き直しで消えない。
+ *   描き直したら sync() で開いているピンを見つけ直す（無くなっていれば閉じる）
+ * - 閉じるのは: 同じピンをもう一度・チップの外・Esc・横スクロール
+ *   （横に送るとピンが動き、チップだけ置いていかれる）
+ * @returns {{open, close, sync, reveal, readonly openKey}}
+ */
+export function wireCatchPins({ plot, scroller, track, recordsOf, today }) {
+  const chip = document.createElement("div");
+  chip.className = "catch-chip";
+  chip.id = "catch-chip";
+  chip.hidden = true;
+  chip.setAttribute("role", "group");
+  chip.setAttribute("aria-label", "釣果の概要");
+  plot.appendChild(chip);
+  let openKey = null;
+  let quietUntil = 0;             // こちらで動かしたスクロールでは閉じない
+
+  const pinOf = (key) => [...track.querySelectorAll(".catch-pin")].find((p) => p.dataset.pin === key) ?? null;
+  const mark = () => {
+    for (const p of track.querySelectorAll(".catch-pin")) {
+      p.setAttribute("aria-expanded", String(p.dataset.pin === openKey));
+    }
+  };
+
+  function close() {
+    if (!openKey) return;
+    openKey = null;
+    chip.hidden = true;
+    chip.innerHTML = "";
+    mark();
+  }
+
+  /* 置き場所: ピンの頭の上。入らなければピンの先の下。**枠の中に収める**
+     （ホームの枠は overflow: hidden。はみ出すと切れる） */
+  function place(pin) {
+    const box = plot.getBoundingClientRect();
+    const at = pin.getBoundingClientRect();
+    const tipX = at.left + at.width / 2 - box.left;
+    const tipY = at.bottom - box.top;
+    const width = Math.min(300, box.width - 16);
+    chip.style.width = `${width}px`;
+    chip.style.maxHeight = `${Math.max(80, box.height - 16)}px`;
+    const left = Math.min(Math.max(8, tipX - width / 2), box.width - width - 8);
+    const height = chip.offsetHeight;
+    let top = tipY - PIN_HEAD_PX - 8 - height;
+    let below = false;
+    if (top < 8) { top = tipY + 8; below = true; }
+    if (top + height > box.height - 8) top = Math.max(8, box.height - 8 - height);
+    chip.style.left = `${left}px`;
+    chip.style.top = `${top}px`;
+    chip.classList.toggle("below", below);
+    chip.style.setProperty("--arrow-x", `${Math.min(width - 14, Math.max(14, tipX - left))}px`);
+  }
+
+  function open(key, { focus = false } = {}) {
+    const pin = pinOf(key);
+    const records = recordsOf(key);
+    if (!pin || !records?.length) { close(); return; }
+    openKey = key;
+    /* 時刻の線の上のピン（別の潮の場所）は、**なぜ曲線に載っていないか**を 1 行だけ添える。
+       いちばん下の線の上にあるので、黙っていると「干潮のときに釣れた」と読める */
+    chip.innerHTML = (key.startsWith("t:")
+      ? `<div class="cc-note">潮の違う場所の釣果（時刻の位置に表示）</div>` : "")
+      + `<div class="cc-list">${catchChipHtml(records, { today })}</div>`;
+    chip.hidden = false;
+    mark();
+    place(pin);
+    if (focus) chip.querySelector("a")?.focus();
+  }
+
+  track.addEventListener("click", (e) => {
+    const pin = e.target.closest(".catch-pin");
+    if (!pin) return;
+    const key = pin.dataset.pin;
+    if (openKey === key) close();
+    else open(key, { focus: e.detail === 0 });       // キーボードで押したときは中へ移る
+  });
+  /* チップの外を押したら閉じる。ピンと、凡例の「釣果 N」（data-catch-jump）は外ではない。
+     凡例のほうは押すと開くので、ここで閉じると開いた直後に閉じてしまう */
+  document.addEventListener("click", (e) => {
+    if (!openKey || chip.contains(e.target)
+        || e.target.closest?.(".catch-pin, [data-catch-jump]")) return;
+    close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !openKey) return;
+    const pin = pinOf(openKey);
+    close();
+    pin?.focus();
+  });
+  scroller.addEventListener("scroll", () => {
+    if (openKey && performance.now() > quietUntil) close();
+  }, { passive: true });
+  /* 画面の大きさが変わったら置き直す。**閉じない。** スマホは縦に送るだけで
+     アドレスバーが出入りして resize が来る。閉じるとページを動かしただけで消える */
+  window.addEventListener("resize", () => {
+    const pin = openKey ? pinOf(openKey) : null;
+    if (pin) place(pin);
+  });
+
+  return {
+    open,
+    close,
+    get openKey() { return openKey; },
+    /** 描き直しのあとに呼ぶ。開いているピンがまだあれば、そこに置き直す */
+    sync() {
+      if (!openKey) return;
+      const pin = pinOf(openKey);
+      if (!pin || !recordsOf(openKey)?.length) { close(); return; }
+      mark();
+      place(pin);
+    },
+    /** ピンが見えるところまで横に送ってから開く（凡例の「釣果 N」から） */
+    reveal(key) {
+      const pin = pinOf(key);
+      if (!pin) return;
+      quietUntil = performance.now() + 600;
+      const box = scroller.getBoundingClientRect();
+      const at = pin.getBoundingClientRect();
+      scroller.scrollLeft += (at.left + at.width / 2) - (box.left + box.width / 2);
+      open(key);
+    },
+  };
 }
 
 export function renderHourlyStrip(box, {
